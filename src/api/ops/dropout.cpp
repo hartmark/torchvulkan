@@ -27,7 +27,7 @@ std::tuple<at::Tensor, at::Tensor> native_dropout_vulkan(const at::Tensor& input
     }
 
     DeviceContext* device = get_device_context(input);
-    at::ScalarType real = random_real_dtype(get_device_context(input), input.scalar_type());
+    at::ScalarType real = random_real_dtype(input.scalar_type());
 
     // elementwise, so it runs over any dense layout as it is; the output and mask keep the input's (as empty_like does)
     at::Tensor src = input.is_non_overlapping_and_dense() ? input : at::empty_like(input).copy_(input);
@@ -51,7 +51,7 @@ std::tuple<at::Tensor, at::Tensor> native_dropout_vulkan(const at::Tensor& input
         .push(seed)
         .push(offset)
         .push(random_real_bits(keep_prob, real))
-        .push(random_real_bits(scale, real));
+        .push_scalar(scale, reduce_accumulate_dtype(src.scalar_type()));
     PushConstants pushConstants = pcs.build();
 
     uint64_t threads = (numel + vecSize - 1) / vecSize;

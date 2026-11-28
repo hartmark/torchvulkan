@@ -83,7 +83,6 @@ public extension half : ITorchVulkan
     public static half castFromF32(float v) { return halfFromFloat(v); }
     // through float32, as PyTorch's c10::Half(double) does
     public static half castFromF64(double v) { return halfFromFloat(float(v)); }
-    public static half castFromEmulatedF64(Float64Emulated v) { return halfFromFloat(v.toF32()); }
 }
 
 // float16 computes in float32 and rounds once, as the CPU and CUDA do: Vulkan lets native float16
@@ -122,7 +121,7 @@ public extension half : IDtypeOps
     public static bool ext_le(half a, half b) { return a <= b; }
     public static bool ext_gt(half a, half b) { return a > b; }
     public static bool ext_ge(half a, half b) { return a >= b; }
-    public static bool ext_nonzero(half a) { return a != half(0.0f); }
+    public static bool ext_nonzero(half a) { return (bit_cast<uint16_t>(a) & uint16_t(0x7FFF)) != 0; }
     public static bool ext_isnan(half a) { return isnan(a); }
     public static half ext_atan2(half a, half b) { return halfFromFloat(float.ext_atan2(float(a), float(b))); }
     public static half ext_exp(half a) { return halfFromFloat(float.ext_exp(float(a))); }
