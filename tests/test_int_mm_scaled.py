@@ -133,3 +133,57 @@ def test_quantize_then_int_mm_scaled_matches_float_linear():
     want = x.double() @ (w.double() * w_scale.double().t()).t()
     rel = ((got.cpu().double() - want).norm() / want.norm()).item()
     assert rel < 1e-2  # int8 activation quantization error
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("per_row,per_col", [(True, True), (False, True), (True, False), (False, False)])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "strided"])
+def test_scalar_scaled_epilogue(monkeypatch, out_dtype, with_bias, per_row, per_col, layout):
+    # Exercise the non-cooperative kernel even on GPUs with native int8 cooperative matrices.
+    # Ragged dimensions also cover a partial K tile and 16-bit stores at odd row boundaries.
+    monkeypatch.setenv("TORCHVULKAN_INT_MM_SCALED_KERNEL", "0")
+    m, k, n = 37, 53, 96
+    if layout == "contiguous":
+        m, k, n = 37, 96, 53  # the RDNA2 Windows report's failing shape
+    a, b, sa, sb, bias = make(m, k, n, m if per_row else 1, n if per_col else 1, with_bias, seed=11)
+    av, bv = a.to(DEVICE), b.to(DEVICE)
+    if layout == "transposed":
+        av, bv = a.t().contiguous().to(DEVICE).t(), b.t().contiguous().to(DEVICE).t()
+    elif layout == "strided":
+        # Neither matrix has a unit stride: coop cannot load these views.
+        abase = torch.zeros(m * 2, k * 2, dtype=torch.int8, device=DEVICE)
+        bbase = torch.zeros(k * 2, n * 2, dtype=torch.int8, device=DEVICE)
+        av, bv = abase[1::2, 1::2], bbase[1::2, 1::2]
+        av.copy_(a)
+        bv.copy_(b)
+    # Noncontiguous scales and a low-precision bias exercise host-side normalization as well.
+    sa_view = sa.expand(-1, 2).to(DEVICE)[:, ::2]
+    sb_view = sb.expand(2, -1).to(DEVICE)[::2, :]
+    bias = bias.to(torch.float16) if bias is not None else None
+    got = torchvulkan.int_mm_scaled(av, bv, sa_view, sb_view,
+                                   bias.to(DEVICE) if bias is not None else None, out_dtype)
+    assert got.device.type == DEVICE and got.dtype == out_dtype
+    want = reference(a, b, sa, sb, bias, out_dtype)
+    rtol = {torch.float32: 2e-6, torch.float16: 2.0 ** -10, torch.bfloat16: 2.0 ** -7}[out_dtype]
+    torch.testing.assert_close(got.cpu().double(), want, rtol=rtol, atol=1e-5 if out_dtype == torch.float32 else 1e-3)
+
+
+@pytest.mark.parametrize("m,k,n", [(1, 4099, 67), (129, 257, 131), (128, 64, 64)])
+def test_scalar_scaled_large_k_and_single_row(monkeypatch, m, k, n):
+    monkeypatch.setenv("TORCHVULKAN_INT_MM_SCALED_KERNEL", "0")
+    a, b, sa, sb, bias = make(m, k, n, m, n, True, seed=12)
+    got = torchvulkan.int_mm_scaled(*(t.to(DEVICE) for t in (a, b, sa, sb, bias)))
+    torch.testing.assert_close(got.cpu().double(), reference(a, b, sa, sb, bias, torch.float32), rtol=2e-6, atol=1e-5)
+
+
+def test_scaled_non_coop_layout_without_override():
+    # Automatic dispatch must use the scalar epilogue for a view that coop cannot load.
+    a, b, sa, sb, bias = make(37, 53, 29, 37, 29, True, seed=13)
+    abase = torch.zeros(74, 106, dtype=torch.int8, device=DEVICE)
+    bbase = torch.zeros(106, 58, dtype=torch.int8, device=DEVICE)
+    av, bv = abase[::2, ::2], bbase[::2, ::2]
+    av.copy_(a)
+    bv.copy_(b)
+    got = torchvulkan.int_mm_scaled(av, bv, sa.to(DEVICE), sb.to(DEVICE), bias.to(DEVICE))
+    torch.testing.assert_close(got.cpu().double(), reference(a, b, sa, sb, bias, torch.float32), rtol=2e-6, atol=1e-5)

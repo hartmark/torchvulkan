@@ -2,6 +2,7 @@
 #include <c10/core/MemoryFormat.h>
 #include <ATen/native/Resize.h>
 #include <functional>
+#include <cstdlib>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
 #include "vulkan/allocator.h"
@@ -805,6 +806,45 @@ struct Int8ScaledEpilogue
     at::ScalarType dtype;
 };
 
+TuneDispatch int8_scalar_dispatch(DeviceContext* device, const at::Tensor& self, const at::Tensor& mat2,
+    const at::Tensor& result, const Int8ScaledEpilogue* epilogue = nullptr)
+{
+    const int64_t M = self.size(0), K = self.size(1), N = mat2.size(1);
+    TuneDispatch d;
+    d.key = epilogue ? ShaderKey{torchvulkan::Kernel::INT_MM_SCALED, epilogue->dtype}
+                     : ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar};
+    d.subgroupSize = device->default_subgroup_size;
+    d.pcs.push(get_tensor_address(self))
+         .push(get_tensor_address(mat2))
+         .push(get_tensor_address(result))
+         .push(self.stride(0))
+         .push(self.stride(1))
+         .push(mat2.stride(0))
+         .push(mat2.stride(1))
+         .push(result.stride(0))
+         .push(static_cast<uint32_t>(M))
+         .push(static_cast<uint32_t>(N))
+         .push(static_cast<uint32_t>(K));
+    d.read = {self, mat2};
+    if (epilogue) {
+        uint32_t layout = (epilogue->scale_a.numel() == M && M != 1 ? 1u : 0u) |
+            (epilogue->scale_b.numel() == N && N != 1 ? 2u : 0u);
+        // IntMMPushConstants occupies 80 bytes as a nested struct (76 bytes plus tail padding).
+        d.pcs.push(uint32_t(0))
+             .push(get_tensor_address(epilogue->scale_a))
+             .push(get_tensor_address(epilogue->scale_b))
+             .push(epilogue->bias.defined() ? get_tensor_address(epilogue->bias) : uint64_t(0))
+             .push(layout);
+        d.read.push_back(epilogue->scale_a);
+        d.read.push_back(epilogue->scale_b);
+        if (epilogue->bias.defined()) d.read.push_back(epilogue->bias);
+    }
+    d.write = {result};
+    d.groupX = static_cast<uint32_t>(ceil_div(N, 64));
+    d.groupY = static_cast<uint32_t>(ceil_div(M, 64));
+    return d;
+}
+
 // self @ mat2 for int8 [M, K] x [K, N] on int8 cooperative matrices into the contiguous [M, N] result: int32 for
 // _int_mm (no epilogue, tuned against the scalar kernel), or the scaled epilogue's dtype. Returns false, dispatching
 // nothing, when no coop config applies.
@@ -936,8 +976,7 @@ bool int8_mm_coop(DeviceContext* device, const at::Tensor& self, const at::Tenso
         {"shared", {0, 1}},
         {"subgroup", subgroup_size_options(device)},
         {"pad", {0, 16}}, // shared-memory rows stay 16-byte aligned, as coop loads require
-        // the scaled epilogue has no scalar kernel; its callers fall back to _int_mm and elementwise scaling
-        {"kernel", scaled ? std::vector<uint32_t>{1} : std::vector<uint32_t>{0, 1}},
+        {"kernel", {0, 1}},
     };
     space.kernel_param = 9;
     space.valid = [&](const TuneConfig& config) {
@@ -973,9 +1012,11 @@ bool int8_mm_coop(DeviceContext* device, const at::Tensor& self, const at::Tenso
 
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
         (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (uint64_t(has_bias) << 47);
+    // The scaled space now includes the scalar epilogue: invalidate its old coop-only choices.
+    // Preserve _int_mm's keys.
+    if (scaled) key |= uint64_t(1) << 48;
     const TuneConfig& config = device->tuner->select(shader, key, space, make_dispatch);
     if (config.empty()) {
-        if (scaled) return false;
         dispatch_tuned_shader(device, scalar_dispatch());
         return true;
     }
@@ -1003,25 +1044,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     materialize_cow(result);
 
     std::function<TuneDispatch()> scalar_dispatch = [&]() {
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar};
-        d.subgroupSize = device->default_subgroup_size;
-        d.pcs.push(get_tensor_address(self))
-             .push(get_tensor_address(mat2))
-             .push(get_tensor_address(result))
-             .push(self.stride(0))
-             .push(self.stride(1))
-             .push(mat2.stride(0))
-             .push(mat2.stride(1))
-             .push(result.stride(0))
-             .push(static_cast<uint32_t>(M))
-             .push(static_cast<uint32_t>(N))
-             .push(static_cast<uint32_t>(K));
-        d.read = {self, mat2};
-        d.write = {result};
-        d.groupX = static_cast<uint32_t>(ceil_div(N, 64));
-        d.groupY = static_cast<uint32_t>(ceil_div(M, 64));
-        return d;
+        return int8_scalar_dispatch(device, self, mat2, result);
     };
 
     if (!int8_mm_coop(device, self, mat2, result, nullptr, scalar_dispatch)) dispatch_tuned_shader(device, scalar_dispatch());
@@ -1088,11 +1111,11 @@ at::Tensor int_mm_scaled_vulkan(const at::Tensor& self, const at::Tensor& mat2, 
     DeviceContext* device = get_device_context(self);
     // a 16-bit result the epilogue isn't built for here (bfloat16 emulated on RDNA3): the float32 epilogue and one cast,
     // rather than _int_mm and the elementwise chain
-    if (M > 0 && N > 0 && K > 0 && dtype != at::kFloat && !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype) &&
-        can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, at::kFloat)) {
+    if (M > 0 && N > 0 && K > 0 && dtype != at::kFloat && !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED, dtype) &&
+        can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED, at::kFloat)) {
         return int_mm_scaled_vulkan(self, mat2, scale_a, scale_b, bias, at::kFloat).to(dtype);
     }
-    if (M == 0 || N == 0 || K == 0 || !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype)) {
+    if (M == 0 || N == 0 || K == 0 || !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED, dtype)) {
         return int_mm_scaled_reference(self, mat2, scale_a, scale_b, bias, out_dtype);
     }
     at::Tensor out = at::empty({M, N}, self.options().dtype(dtype));
@@ -1103,13 +1126,14 @@ at::Tensor int_mm_scaled_vulkan(const at::Tensor& self, const at::Tensor& mat2, 
         has_bias ? bias->to(at::kFloat).reshape({-1}).contiguous() : at::Tensor(),
         dtype,
     };
-    std::function<TuneDispatch()> no_scalar = []() -> TuneDispatch {
-        TORCH_CHECK(false, "int_mm_scaled: the scaled epilogue has no scalar kernel");
-        return TuneDispatch{};
+    std::function<TuneDispatch()> scalar_dispatch = [&]() {
+        return int8_scalar_dispatch(device, self, mat2, out, &epilogue);
     };
-    if (!int8_mm_coop(device, self, mat2, out, &epilogue, no_scalar)) {
-        // no int8 cooperative matrices here: _int_mm (scalar kernel) and elementwise scaling
-        return int_mm_scaled_reference(self, mat2, scale_a, scale_b, bias, out_dtype);
+    const char* kernel = std::getenv("TORCHVULKAN_INT_MM_SCALED_KERNEL");
+    const bool force_scalar = kernel && std::string_view(kernel) == "0";
+    if (force_scalar || !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype) ||
+        !int8_mm_coop(device, self, mat2, out, &epilogue, scalar_dispatch)) {
+        dispatch_tuned_shader(device, scalar_dispatch());
     }
     return out;
 }

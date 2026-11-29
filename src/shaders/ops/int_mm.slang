@@ -30,21 +30,15 @@ static const uint THREADS = 256;
 groupshared int tileA[TK * (TM + 1)];
 groupshared int tileB[TK * (TN + 1)];
 
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void int_mm_main<T : ITorchVulkan>(
-    uint3 li : SV_GroupThreadID,
-    uint3 wg : SV_GroupID,
-    uniform IntMMPushConstants pcs)
+void int_mm_accumulate<T : ITorchVulkan>(
+    uint3 li, uint3 wg, IntMMPushConstants pcs, out int acc[4][4])
 {
     T* A = (T*)pcs.a;
     T* B = (T*)pcs.b;
-    int32_t* C = (int32_t*)pcs.out;
     uint tid = li.y * 16 + li.x;
     uint m0 = wg.y * TM;
     uint n0 = wg.x * TN;
 
-    int acc[4][4];
     [unroll] for (uint i = 0; i < 4; i++)
         [unroll] for (uint j = 0; j < 4; j++)
             acc[i][j] = 0;
@@ -88,6 +82,21 @@ void int_mm_main<T : ITorchVulkan>(
         GroupMemoryBarrierWithGroupSync();
     }
 
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void int_mm_main<T : ITorchVulkan>(
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform IntMMPushConstants pcs)
+{
+    int acc[4][4];
+    int_mm_accumulate<T>(li, wg, pcs, acc);
+    int32_t* C = (int32_t*)pcs.out;
+    uint m0 = wg.y * TM;
+    uint n0 = wg.x * TN;
+
     [unroll] for (uint i = 0; i < 4; i++)
     {
         uint m = m0 + li.y * 4 + i;
@@ -97,6 +106,48 @@ void int_mm_main<T : ITorchVulkan>(
             uint n = n0 + li.x * 4 + j;
             if (n < pcs.N)
                 C[int64_t(m) * pcs.out_stride_m + int64_t(n)] = acc[i][j];
+        }
+    }
+}
+
+// The same scalar GEMM, with scaling and bias applied before the only output store.
+// This remains a tuner candidate when a driver advertises emulated int8 cooperative matrices.
+struct IntMMScaledScalarPushConstants
+{
+    IntMMPushConstants mm;
+    uint64_t scale_a;
+    uint64_t scale_b;
+    uint64_t bias;
+    uint scale_layout; // bit 0: per-row scale, bit 1: per-column scale
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void int_mm_scaled_main<TOut : ITorchVulkan>(
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform IntMMScaledScalarPushConstants p)
+{
+    int acc[4][4];
+    int_mm_accumulate<int8_t>(li, wg, p.mm, acc);
+    float* scale_a = (float*)p.scale_a;
+    float* scale_b = (float*)p.scale_b;
+    float* bias = (float*)p.bias;
+    TOut* C = (TOut*)p.mm.out;
+    [unroll] for (uint i = 0; i < 4; i++)
+    {
+        uint m = wg.y * TM + li.y * 4 + i;
+        if (m >= p.mm.M) continue;
+        [unroll] for (uint j = 0; j < 4; j++)
+        {
+            uint n = wg.x * TN + li.x * 4 + j;
+            if (n < p.mm.N)
+            {
+                float v = float(acc[i][j]) * scale_a[(p.scale_layout & 1u) != 0 ? m : 0]
+                    * scale_b[(p.scale_layout & 2u) != 0 ? n : 0];
+                if (p.bias != 0) v = v + bias[n];
+                C[int64_t(m) * p.mm.out_stride_m + int64_t(n)] = castValue<float, TOut>(v);
+            }
         }
     }
 }
