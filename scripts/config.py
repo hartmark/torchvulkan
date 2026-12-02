@@ -287,4 +287,7 @@ KERNELS = [
     Kernel('distribution', 'ops/distribution.slang', [
         Entry('distribution_main', ALL_FLOATS),
     ]),
+    Kernel('kitchen_convrot_probe', 'ops/kitchen_convrot_probe.slang', [
+        Entry('kitchen_convrot_probe_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
 ]
