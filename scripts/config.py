@@ -297,4 +297,7 @@ KERNELS = [
     Kernel('mul_store', 'ops/mul_mixed.slang', [
         Entry('mul_store_main', [F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),
+    Kernel('kitchen_convrot_probe', 'ops/kitchen_convrot_probe.slang', [
+        Entry('kitchen_convrot_probe_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
 ]
