@@ -155,6 +155,7 @@ KERNELS = [
     ]),
     Kernel('reduce_subgroup', 'ops/reduce_subgroup.slang', [
         Entry('reduce_subgroup_main', [F32, F16]),
+        Entry('extrema_subgroup_main', [BF16, BF16_EMULATED]),
     ]),
     Kernel('arg_reduce', 'ops/arg_reduce.slang', [
         Entry('arg_reduce_main', ALL_DTYPES),
@@ -269,6 +270,9 @@ KERNELS = [
     Kernel('attention_coop', 'ops/attention_coop.slang', [
         Entry('attention_coop_main', FLOATS),
     ], coop_dims=(11, 1009)), # BLOCK_SIZE, COOP_DIM in attention_coop.slang
+    Kernel('attention_warp', 'ops/attention_warp.slang', [
+        Entry('attention_warp_main', FLOATS),
+    ], coop_dims=(10, 1009)), # BLOCK_SIZE, COOP_DIM in attention_warp.slang
     Kernel('attention_coop_backward', 'ops/attention_coop.slang', [
         Entry('attention_coop_backward_main', FLOATS),
     ], coop_dims=(11, 1009)),
@@ -286,5 +290,14 @@ KERNELS = [
     ]),
     Kernel('distribution', 'ops/distribution.slang', [
         Entry('distribution_main', ALL_FLOATS),
+    ]),
+    Kernel('mul_promote', 'ops/mul_mixed.slang', [
+        Entry('mul_promote_main', [I32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
+    ]),
+    Kernel('mul_store', 'ops/mul_mixed.slang', [
+        Entry('mul_store_main', [F16, BF16] + EMULATED_FLOATS, ('vec',)),
+    ]),
+    Kernel('kitchen_convrot_probe', 'ops/kitchen_convrot_probe.slang', [
+        Entry('kitchen_convrot_probe_main', [F32, F16, BF16] + EMULATED_FLOATS),
     ]),
 ]

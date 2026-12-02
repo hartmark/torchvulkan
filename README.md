@@ -101,6 +101,7 @@ torchvulkan.__version__               # package version
 | `TORCHVULKAN_STRICT_ALLOCATION=1` | Error instead of allocating past the VRAM budget |
 | `TORCHVULKAN_TUNE_BUDGET_S` | Autotuning time limit per operation in seconds (default `20`, `0` for none) |
 | `TORCHVULKAN_TUNE_LOG=1` | Log autotuner decisions |
+| `TORCHVULKAN_TUNE_PATH=synchronous` or `prefetch_kv` | Compare warp-attention with and without K/V register prefetch; eligible native FP16/BF16 heads up to 128 channels measure both automatically at the selected tile |
 | `TORCHVULKAN_CACHE_DIR` | Pipeline and tuning cache directory (default `~/.cache/torchvulkan`, `%LOCALAPPDATA%\torchvulkan` on Windows) |
 | `TORCHVULKAN_PIPELINE_CACHE=0` | Disable the pipeline cache |
 | `TORCHVULKAN_STAGING_CACHE_MB` | Host staging memory for transfers (default `256`) |
@@ -109,6 +110,8 @@ torchvulkan.__version__               # package version
 | `TORCHVULKAN_VALIDATION=1` | Enable the Khronos validation layer (`sync` adds synchronization validation) |
 | `TORCHVULKAN_PROFILE=1` | Print driver statistics for each compiled pipeline |
 | `TORCHVULKAN_EMULATE=1` | Force emulated dtypes, for testing |
+
+Autotuning records are checked against the current parameter options and validity rules before reuse, including records already held in memory. Changes to parameter options, seeds, or ordered path names create new cache keys. Attention also keys its search on all candidate shader binaries and its prefetch choice on the selected tile. These changes trigger tuning on first use; old cache files do not need to be deleted.
 
 ## Limitations
 
